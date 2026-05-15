@@ -11,7 +11,7 @@ import "time"
 const (
 	defaultCreateSessionRetries    = 10
 	defaultCreateSessionRetryDelay = 100 * time.Millisecond
-	defaultSessionCacheSize        = 10
+	defaultSessionCacheSize        = 30
 )
 
 // PKCS11Opts contains options for the P11Factory
@@ -29,6 +29,17 @@ type PKCS11Opts struct {
 	AltID          string         `json:"altid,omitempty"`
 	KeyIDs         []KeyIDMapping `json:"keyids,omitempty" mapstructure:"keyids"`
 
+	// SessionCacheSize bounds the number of PKCS#11 sessions that can be
+	// concurrently checked out (in-flight) from the Provider. When the
+	// limit is reached, callers of getSession block until an in-flight
+	// session is returned via returnSession or closed via closeSession.
+	// A value of 0 selects defaultSessionCacheSize; a negative value
+	// disables the bound entirely (matching pre-bounded behaviour).
+	SessionCacheSize int `json:"sessionCacheSize,omitempty" yaml:"SessionCacheSize" mapstructure:"sessionCacheSize"`
+
+	// sessionCacheSize holds the resolved effective value used internally
+	// by New() after applying defaults. It is not part of the user-facing
+	// API; external callers configure the bound via SessionCacheSize above.
 	sessionCacheSize        int
 	createSessionRetries    int
 	createSessionRetryDelay time.Duration

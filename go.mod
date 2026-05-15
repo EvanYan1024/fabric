@@ -125,3 +125,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20251202230838-ff82c1b0f217 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260319201613-d00831a3d3e7 // indirect
 )
+
+replace github.com/hyperledger/fabric-lib-go => github.com/EvanYan1024/fabric-lib-go v0.0.0-20260515022648-692eef6d77a0

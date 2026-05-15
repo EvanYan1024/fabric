@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package pkcs11
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"github.com/miekg/pkcs11"
 	"github.com/pkg/errors"
 	"go.uber.org/zap/zapcore"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -49,6 +51,12 @@ type Provider struct {
 
 	sessLock sync.Mutex
 	sessPool chan pkcs11.SessionHandle
+	// sessSem bounds the number of concurrently outstanding (checked-out)
+	// sessions to sessionCacheSize. It is nil when sessionCacheSize is 0
+	// (unbounded mode, matching the prior behaviour). Cached sessions in
+	// sessPool do not hold a slot; the slot is released on returnSession
+	// (when the session is cached) or on closeSession.
+	sessSem  *semaphore.Weighted
 	sessions map[pkcs11.SessionHandle]struct{}
 
 	cacheLock   sync.RWMutex
@@ -90,9 +98,7 @@ func New(opts PKCS11Opts, keyStore bccsp.KeyStore, options ...Option) (*Provider
 		return nil, errors.Wrapf(err, "Failed initializing fallback SW BCCSP")
 	}
 
-	if opts.sessionCacheSize == 0 {
-		opts.sessionCacheSize = defaultSessionCacheSize
-	}
+	opts.sessionCacheSize = resolveSessionCacheSize(opts.SessionCacheSize)
 	if opts.createSessionRetries == 0 {
 		opts.createSessionRetries = defaultCreateSessionRetries
 	}
@@ -101,8 +107,10 @@ func New(opts PKCS11Opts, keyStore bccsp.KeyStore, options ...Option) (*Provider
 	}
 
 	var sessPool chan pkcs11.SessionHandle
+	var sessSem *semaphore.Weighted
 	if opts.sessionCacheSize > 0 {
 		sessPool = make(chan pkcs11.SessionHandle, opts.sessionCacheSize)
+		sessSem = semaphore.NewWeighted(int64(opts.sessionCacheSize))
 	}
 
 	csp := &Provider{
@@ -112,6 +120,7 @@ func New(opts PKCS11Opts, keyStore bccsp.KeyStore, options ...Option) (*Provider
 		createSessionRetries:    opts.createSessionRetries,
 		createSessionRetryDelay: opts.createSessionRetryDelay,
 		sessPool:                sessPool,
+		sessSem:                 sessSem,
 		sessions:                map[pkcs11.SessionHandle]struct{}{},
 		handleCache:             map[string]pkcs11.ObjectHandle{},
 		keyCache:                map[string]bccsp.Key{},
@@ -126,6 +135,17 @@ func New(opts PKCS11Opts, keyStore bccsp.KeyStore, options ...Option) (*Provider
 	}
 
 	return csp.initialize(opts)
+}
+
+// resolveSessionCacheSize returns the effective session cache size for the
+// given user-configured value: zero selects the package default, while
+// negative values are returned verbatim so the caller can preserve the
+// unbounded code path.
+func resolveSessionCacheSize(configured int) int {
+	if configured == 0 {
+		return defaultSessionCacheSize
+	}
+	return configured
 }
 
 func (csp *Provider) initialize(opts PKCS11Opts) (*Provider, error) {
@@ -161,7 +181,7 @@ func (csp *Provider) initialize(opts PKCS11Opts) (*Provider, error) {
 		csp.ctx = ctx
 		csp.pin = opts.Pin
 
-		session, err := csp.createSession()
+		session, err := csp.getSession()
 		if err != nil {
 			return nil, err
 		}
@@ -329,16 +349,42 @@ func (csp *Provider) verifyECDSA(k ecdsaPublicKey, signature, digest []byte) (bo
 	return csp.verifyP11ECDSA(k.ski, digest, r, s, k.pub.Curve.Params().BitSize/8)
 }
 
+// getSession returns a session for the caller to use. If a cached session is
+// available it is returned; otherwise a new session is opened, gated by the
+// sessSem semaphore so the number of concurrently outstanding sessions never
+// exceeds sessionCacheSize. When sessionCacheSize is 0, the semaphore is nil
+// and sessions are opened without bound (preserving the original behaviour).
+//
+// Slot accounting:
+//   - Acquire one slot up front, before either reusing a cached session or
+//     opening a new one. The slot represents the resulting outstanding session.
+//   - returnSession releases the slot when the session is successfully cached.
+//   - closeSession releases the slot when a known session is closed.
+//
+// This intentionally keeps cached sessions out of the slot count: a session
+// sitting in sessPool is not in-flight and should not block a caller waiting
+// for a slot. A caller that subsequently pulls that cached session out will
+// reacquire its own slot.
 func (csp *Provider) getSession() (session pkcs11.SessionHandle, err error) {
-	for {
-		select {
-		case session = <-csp.sessPool:
-			return
-		default:
-			// cache is empty (or completely in use), create a new session
-			return csp.createSession()
-		}
+	if csp.sessSem == nil {
+		return csp.createSession()
 	}
+
+	if err = csp.sessSem.Acquire(context.Background(), 1); err != nil {
+		return 0, errors.Wrap(err, "acquire session slot")
+	}
+
+	select {
+	case session = <-csp.sessPool:
+		return session, nil
+	default:
+	}
+
+	session, err = csp.createSession()
+	if err != nil {
+		csp.sessSem.Release(1)
+	}
+	return session, err
 }
 
 func (csp *Provider) createSession() (pkcs11.SessionHandle, error) {
@@ -379,21 +425,36 @@ func (csp *Provider) closeSession(session pkcs11.SessionHandle) {
 	}
 
 	csp.sessLock.Lock()
-	defer csp.sessLock.Unlock()
 
-	// purge the handle cache if the last session closes
+	// Only release the semaphore slot when the session was previously tracked
+	// in csp.sessions. This guards against double-release when closeSession is
+	// invoked for a partially-opened session (e.g. OpenSession succeeded but
+	// Login subsequently failed and the caller closed the bare session before
+	// it was registered).
+	_, known := csp.sessions[session]
 	delete(csp.sessions, session)
+	// purge the handle cache if the last session closes
 	if len(csp.sessions) == 0 {
 		csp.clearCaches()
+	}
+	csp.sessLock.Unlock()
+
+	if known && csp.sessSem != nil {
+		csp.sessSem.Release(1)
 	}
 }
 
 func (csp *Provider) returnSession(session pkcs11.SessionHandle) {
 	select {
 	case csp.sessPool <- session:
-		// returned session back to session cache
+		// Cached. Release the slot so a waiting caller can open a new session
+		// (or pull this one out of the cache and reacquire its own slot).
+		if csp.sessSem != nil {
+			csp.sessSem.Release(1)
+		}
 	default:
-		// have plenty of sessions in cache, dropping
+		// Cache is full; close the session. closeSession releases the slot
+		// for known sessions.
 		csp.closeSession(session)
 	}
 }

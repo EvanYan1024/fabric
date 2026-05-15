@@ -225,7 +225,7 @@ github.com/hyperledger/fabric-config/protolator/protoext/ledger/rwsetext
 github.com/hyperledger/fabric-config/protolator/protoext/mspext
 github.com/hyperledger/fabric-config/protolator/protoext/ordererext
 github.com/hyperledger/fabric-config/protolator/protoext/peerext
-# github.com/hyperledger/fabric-lib-go v1.1.3
+# github.com/hyperledger/fabric-lib-go v1.1.3 => github.com/EvanYan1024/fabric-lib-go v0.0.0-20260515022648-692eef6d77a0
 ## explicit; go 1.24.2
 github.com/hyperledger/fabric-lib-go/bccsp
 github.com/hyperledger/fabric-lib-go/bccsp/factory
@@ -764,3 +764,4 @@ gopkg.in/alecthomas/kingpin.v2
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
+# github.com/hyperledger/fabric-lib-go => github.com/EvanYan1024/fabric-lib-go v0.0.0-20260515022648-692eef6d77a0
